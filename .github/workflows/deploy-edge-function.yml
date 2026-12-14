@@ -1,0 +1,112 @@
+# Template of the workflow that deploys one platform Edge Function (PLAT-113).
+#
+# It does not run in this repo. The owner copies it to `.github/workflows/deploy-edge-function.yml`
+# in the private deploy repo, where the Supabase tokens are. Change it here, merge, and copy it
+# again; never edit the copy. Setup and use: docs/runbooks/edge-functions-deploy.md.
+# scripts/__tests__/deploy-workflow.test.mjs guards it.
+#
+# Secrets in the deploy repo:
+#   SUPABASE_DEPLOY_TOKEN_DEV   Edge Functions: Read-write, only the dev project
+#   SUPABASE_DEPLOY_TOKEN_LIVE  Edge Functions: Read-write, only the live project
+#   PLATFORM_DEPLOY_KEY         private half of a read-only deploy key on FS4L_Platform
+#
+# No step runs a script from the checked-out repo: its files are only input for the CLI.
+name: Deploy Edge Function
+
+run-name: Deploy ${{ inputs.function }} to ${{ inputs.target }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      function:
+        description: Function
+        type: choice
+        required: true
+        # Every folder under supabase/functions/ except those starting with `_`.
+        options:
+          - apple-token-exchange
+          - create-billing-portal-session
+          - create-checkout-session
+          - delete-account
+          - export-account
+          - get-plans
+          - revenuecat-webhook
+          - send-auth-email
+          - stripe-webhook
+      target:
+        description: Target project
+        type: choice
+        required: true
+        default: dev
+        options:
+          - dev
+          - live
+
+# The job token is not used: the checkout goes over SSH with the deploy key.
+permissions: {}
+
+concurrency:
+  group: deploy-${{ inputs.target }}-${{ inputs.function }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Choose the project
+        id: project
+        env:
+          TARGET: ${{ inputs.target }}
+        run: |
+          case "$TARGET" in
+            dev) project_ref=fpbgtdapaknqcinfmapf ;;
+            live) project_ref=hnfgngeqjmjoextlofir ;;
+            *) echo "::error::Unknown target: $TARGET"; exit 1 ;;
+          esac
+          echo "ref=$project_ref" >> "$GITHUB_OUTPUT"
+
+      # Installed before the checkout, so nothing from the repo can influence the installation.
+      - uses: supabase/setup-cli@689adcfb80d947100a1eab127289b97d1fb07b13 # v3.2.0
+        with:
+          version: 3.6.0
+
+      # Always main, whatever branch this workflow was started on.
+      - name: Check out FS4L_Platform (main)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: FamilySkills4Life/FS4L_Platform
+          ref: main
+          ssh-key: ${{ secrets.PLATFORM_DEPLOY_KEY }}
+          persist-credentials: false
+          path: platform
+
+      - name: Deploy
+        working-directory: platform
+        env:
+          FUNCTION: ${{ inputs.function }}
+          TARGET: ${{ inputs.target }}
+          PROJECT_REF: ${{ steps.project.outputs.ref }}
+          # Only the token of the chosen target reaches this step.
+          SUPABASE_ACCESS_TOKEN: ${{ secrets[inputs.target == 'live' && 'SUPABASE_DEPLOY_TOKEN_LIVE' || 'SUPABASE_DEPLOY_TOKEN_DEV'] }}
+        run: |
+          if [ -z "$SUPABASE_ACCESS_TOKEN" ]; then
+            echo "::error::The Supabase token for target $TARGET is not set as a secret in this repo."
+            exit 1
+          fi
+          if [[ ! "$FUNCTION" =~ ^[a-z0-9][a-z0-9-]*$ ]] || [ ! -f "supabase/functions/$FUNCTION/index.ts" ]; then
+            echo "::error::Function $FUNCTION is not on main."
+            exit 1
+          fi
+          commit="$(git rev-parse HEAD)"
+          {
+            echo "Function:    $FUNCTION"
+            echo "Target:      $TARGET"
+            echo "Project ref: $PROJECT_REF"
+            echo "Commit:      $commit (main of FamilySkills4Life/FS4L_Platform)"
+          } | tee "$RUNNER_TEMP/summary.txt"
+          { echo '```'; cat "$RUNNER_TEMP/summary.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          # --remote needs its value after `=`. --yes: CLI 3 asks to confirm a hosted change and a run
+          # cannot answer; starting this workflow is the confirmation.
+          supabase functions deploy "$FUNCTION" --remote="$PROJECT_REF" --use-api --yes
