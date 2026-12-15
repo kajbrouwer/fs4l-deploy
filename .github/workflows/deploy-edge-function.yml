@@ -33,6 +33,7 @@ on:
           - revenuecat-webhook
           - send-auth-email
           - stripe-webhook
+          - sync-entitlement
       target:
         description: Target project
         type: choice
